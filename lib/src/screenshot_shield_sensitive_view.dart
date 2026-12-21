@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -16,6 +17,10 @@ enum SensitiveProtection {
 
   /// While recording or mirrored, and while the app is not in the foreground, which
   /// keeps the region out of the app-switcher snapshot. The default.
+  ///
+  /// On Android the system takes its app-switcher snapshot as the app pauses, usually
+  /// before the region has drawn its first copy, so use [always] for region-level
+  /// coverage there.
   whileCaptured,
 
   /// Whenever the region is mounted, which also blanks foreground screenshots. The user
@@ -24,18 +29,23 @@ enum SensitiveProtection {
   always,
 }
 
-/// iOS only: keeps its subtree out of captures while the screen is recorded, mirrored,
-/// or the app is in the background.
+/// Keeps its subtree out of captures while the screen is recorded, mirrored, or the app
+/// is in the background (iOS and Android).
 ///
 /// Invisible in the tree by default: it wraps [child] in a layout-neutral box that paints
 /// nothing, creates no platform view and rasterises nothing until protection is needed.
-/// Engaged, it is a platform view whose layer sits in a capture-excluded canvas, so a
-/// capture gets no pixels from the region and shows [captureColor] instead, while the user
-/// sees a continuously refreshed copy of the subtree over [backdropColor].
+/// Engaged, it is a platform view whose content the OS leaves out of captures, so a
+/// capture gets no pixels from the region - iOS shows [captureColor] (or
+/// [capturePlaceholder]), Android blacks the region out - while the user sees a
+/// continuously refreshed copy of the subtree over [backdropColor].
+///
+/// On iOS the view is a native view nested in a capture-excluded canvas; on Android it is
+/// a secure `SurfaceView`. The region is laid out exactly like the bare child either way,
+/// and platforms without region protection (desktop) build [child] directly.
 ///
 /// [protection] selects when that happens, and [refreshInterval] bounds the cost.
 class ScreenshotShieldSensitiveView extends StatefulWidget {
-  /// Creates a widget that keeps [child] out of captures on iOS.
+  /// Creates a widget that keeps [child] out of captures on iOS and Android.
   const ScreenshotShieldSensitiveView({
     super.key,
     required this.child,
@@ -60,6 +70,9 @@ class ScreenshotShieldSensitiveView extends StatefulWidget {
   /// It is painted in Flutter behind the capture-excluded canvas, so the user
   /// never sees it (the canvas covers it with the copy over [backdropColor]); a
   /// capture does, because the excluded canvas contributes nothing to it.
+  ///
+  /// On Android, the system blacks out the region's secure surface in captures, so
+  /// a capture gets a black rectangle there and this colour is not shown.
   final Color? captureColor;
 
   /// What a capture shows in place of the region, instead of a solid [captureColor].
@@ -89,6 +102,9 @@ class ScreenshotShieldSensitiveView extends StatefulWidget {
   /// Whatever it leaves uncovered or translucent shows the live content to captures, so
   /// keep it opaque over anything sensitive unless partial exposure (such as a blur) is
   /// what you want. It never receives pointer events or contributes semantics.
+  ///
+  /// On Android, the system blacks out the region's secure surface in captures, so
+  /// a capture gets a black rectangle there and the placeholder is not shown.
   final Widget? capturePlaceholder;
 
   /// What the user sees behind the copy where [child] is transparent, while the region
@@ -133,8 +149,10 @@ class ScreenshotShieldSensitiveView extends StatefulWidget {
 
   /// Whether the current platform can exclude a region from captures.
   ///
-  /// Only iOS is implemented; every other platform builds [child] directly.
-  static bool get isSupported => defaultTargetPlatform == TargetPlatform.iOS;
+  /// Region protection is implemented on iOS and Android. Every other platform builds
+  /// [child] directly.
+  static bool get isSupported =>
+      defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.android;
 
   @override
   State<ScreenshotShieldSensitiveView> createState() => _ScreenshotShieldSensitiveViewState();
@@ -511,16 +529,54 @@ class _ScreenshotShieldSensitiveViewState extends State<ScreenshotShieldSensitiv
                 IgnorePointer(child: ExcludeSemantics(child: placeholder))
               else
                 const SizedBox.shrink(),
-              UiKitView(
-                viewType: _viewType,
-                creationParams: <String, dynamic>{'enabled': true},
-                creationParamsCodec: const StandardMessageCodec(),
-                hitTestBehavior: .transparent,
-                onPlatformViewCreated: _handlePlatformViewCreated,
-              ),
+              if (defaultTargetPlatform == TargetPlatform.android)
+                _buildAndroidCopy()
+              else
+                UiKitView(
+                  viewType: _viewType,
+                  creationParams: const <String, dynamic>{'enabled': true},
+                  creationParamsCodec: const StandardMessageCodec(),
+                  hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+                  onPlatformViewCreated: _handlePlatformViewCreated,
+                ),
             ],
           ),
       ],
+    );
+  }
+
+  /// The Android copy: a secure `SurfaceView` hosted with hybrid composition.
+  ///
+  /// Composition is not optional here. The default texture mode renders the view
+  /// into a virtual display, which the system treats as non-secure: a secure
+  /// surface draws nothing into it, so the region would come out black on screen.
+  /// Hybrid composition keeps the secure surface in the window, where it is shown
+  /// to the user and blacked out in captures.
+  Widget _buildAndroidCopy() {
+    return PlatformViewLink(
+      viewType: _viewType,
+      surfaceFactory: (BuildContext context, PlatformViewController controller) {
+        return AndroidViewSurface(
+          controller: controller as AndroidViewController,
+          // Taps, drags, focus and text input belong to the live subtree below.
+          hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+          gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+        );
+      },
+      onCreatePlatformView: (PlatformViewCreationParams params) {
+        final ExpensiveAndroidViewController controller = PlatformViewsService.initExpensiveAndroidView(
+          id: params.id,
+          viewType: _viewType,
+          layoutDirection: Directionality.of(context),
+          creationParams: const <String, dynamic>{'enabled': true},
+          creationParamsCodec: const StandardMessageCodec(),
+          onFocus: () => params.onFocusChanged(true),
+        );
+        controller.addOnPlatformViewCreatedListener(params.onPlatformViewCreated);
+        controller.addOnPlatformViewCreatedListener(_handlePlatformViewCreated);
+        controller.create();
+        return controller;
+      },
     );
   }
 }

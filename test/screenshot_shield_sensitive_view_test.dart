@@ -37,13 +37,19 @@ void main() {
   });
 
   group('ScreenshotShieldSensitiveView', () {
-    test('is supported on iOS only', () {
+    test('is supported on iOS and Android, and nowhere else', () {
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       expect(ScreenshotShieldSensitiveView.isSupported, isTrue);
 
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      expect(ScreenshotShieldSensitiveView.isSupported, isTrue);
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      expect(ScreenshotShieldSensitiveView.isSupported, isFalse);
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       expect(ScreenshotShieldSensitiveView.isSupported, isFalse);
     });
 
@@ -57,8 +63,9 @@ void main() {
 
       expect(find.text('secret'), findsOneWidget);
       expect(find.byType(UiKitView), findsNothing);
+      expect(find.byType(PlatformViewLink), findsNothing);
       expect(find.byType(ScreenshotShieldRegionLayout), findsNothing);
-    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
     testWidgets('leaves the child interactive where there is no native support', (WidgetTester tester) async {
       var taps = 0;
@@ -79,7 +86,7 @@ void main() {
 
       await tester.tap(find.byType(GestureDetector));
       expect(taps, 1);
-    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
   });
 
   group('on iOS', () {
@@ -679,6 +686,281 @@ void main() {
 
       expect(platform.calls, isNot(contains('startListening')));
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+  });
+
+  group('on Android', () {
+    late _FakeShieldPlatform platform;
+    late ScreenshotShield shield;
+    late List<MethodCall> viewCalls;
+    late List<MethodCall> platformViewCalls;
+    late bool respondToSnapshots;
+    late int createCalls;
+
+    setUp(() {
+      platform = _FakeShieldPlatform();
+      shield = ScreenshotShield(platform: platform);
+      viewCalls = <MethodCall>[];
+      platformViewCalls = <MethodCall>[];
+      respondToSnapshots = true;
+      createCalls = 0;
+      final TestDefaultBinaryMessenger messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      // Stays installed through teardown: disposal also talks to this channel.
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (MethodCall call) async {
+        platformViewCalls.add(call);
+        if (call.method == 'create') {
+          createCalls++;
+          final int viewId = (call.arguments as Map<Object?, Object?>)['id'] as int;
+          if (respondToSnapshots) {
+            messenger.setMockMethodCallHandler(MethodChannel('screenshot_shield/sensitive_view/$viewId'), (
+              MethodCall call,
+            ) async {
+              viewCalls.add(call);
+              return null;
+            });
+          }
+        }
+        return null;
+      });
+    });
+
+    tearDown(() async {
+      await platform.recording.close();
+    });
+
+    /// Lets the rasterise -> channel round trip complete.
+    Future<void> settleSnapshot(WidgetTester tester) async {
+      for (var i = 0; i < 4; i++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      }
+      await tester.pump();
+    }
+
+    int snapshotCount() => viewCalls.where((MethodCall call) => call.method == 'setSnapshot').length;
+
+    Widget region({
+      Widget? child,
+      SensitiveProtection protection = SensitiveProtection.whileCaptured,
+      bool enabled = true,
+      Color? captureColor,
+      Color? backdropColor,
+      Widget? capturePlaceholder,
+    }) {
+      return ScreenshotShieldScope(
+        shield: shield,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: ScreenshotShieldSensitiveView(
+              protection: protection,
+              enabled: enabled,
+              captureColor: captureColor,
+              backdropColor: backdropColor,
+              capturePlaceholder: capturePlaceholder,
+              child: child ?? const SizedBox(width: 200, height: 80, child: Text('secret')),
+            ),
+          ),
+        ),
+      );
+    }
+
+    RenderScreenshotShieldRegion renderRegion(WidgetTester tester) =>
+        tester.renderObject<RenderScreenshotShieldRegion>(find.byType(ScreenshotShieldRegionLayout));
+
+    testWidgets('lays out exactly like the bare child while idle', (WidgetTester tester) async {
+      const Key childKey = Key('child');
+      await tester.pumpWidget(region(child: const SizedBox(key: childKey, width: 120, height: 40)));
+      final Rect regionRect = tester.getRect(find.byKey(childKey));
+      expect(find.byType(PlatformViewLink), findsNothing);
+      expect(find.byType(AndroidViewSurface), findsNothing);
+
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(child: SizedBox(key: childKey, width: 120, height: 40)),
+        ),
+      );
+      final Rect bareRect = tester.getRect(find.byKey(childKey));
+
+      expect(regionRect, bareRect);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('always protection hosts a secure native copy with hybrid composition', (WidgetTester tester) async {
+      await tester.pumpWidget(region(protection: SensitiveProtection.always));
+      expect(find.text('secret'), findsOneWidget);
+      await tester.pump();
+
+      expect(find.byType(PlatformViewLink), findsOneWidget);
+      expect(find.byType(AndroidViewSurface), findsOneWidget);
+      // Not UiKitView, and not AndroidView's texture mode: a virtual display treats
+      // a secure surface as non-secure and shows the region black on screen.
+      expect(find.byType(UiKitView), findsNothing);
+      expect(find.byType(AndroidView), findsNothing);
+      final MethodCall create = platformViewCalls.firstWhere((MethodCall call) => call.method == 'create');
+      final Map<Object?, Object?> arguments = create.arguments as Map<Object?, Object?>;
+      expect(arguments['viewType'], 'screenshot_shield/sensitive_view');
+      expect(arguments['hybrid'], isTrue);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('paints nothing over the subtree until a copy exists, then the capture colour', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(region(protection: SensitiveProtection.always, captureColor: const Color(0xFF112233)));
+      await tester.pump();
+
+      expect(renderRegion(tester).captureColor, isNull);
+
+      await settleSnapshot(tester);
+      expect(snapshotCount(), greaterThanOrEqualTo(1));
+      expect(renderRegion(tester).captureColor, const Color(0xFF112233));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('sends raw RGBA pixels, their size and the backdrop colour', (WidgetTester tester) async {
+      await tester.pumpWidget(region(protection: SensitiveProtection.always, backdropColor: const Color(0xFF445566)));
+      await tester.pump();
+      await settleSnapshot(tester);
+
+      expect(snapshotCount(), greaterThanOrEqualTo(1));
+      final MethodCall snapshot = viewCalls.firstWhere((MethodCall call) => call.method == 'setSnapshot');
+      final Map<Object?, Object?> arguments = snapshot.arguments as Map<Object?, Object?>;
+      final Uint8List bytes = arguments['bytes']! as Uint8List;
+      final int width = arguments['width']! as int;
+      final int height = arguments['height']! as int;
+
+      expect(bytes.length, width * height * 4);
+      expect(width, greaterThan(0));
+      expect(height, greaterThan(0));
+      expect(arguments['backdropColor'], const Color(0xFF445566).toARGB32());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('shows the capture placeholder instead of the capture colour once a copy exists', (
+      WidgetTester tester,
+    ) async {
+      const placeholderKey = Key('placeholder');
+      await tester.pumpWidget(
+        region(
+          protection: SensitiveProtection.always,
+          capturePlaceholder: const ColoredBox(key: placeholderKey, color: Color(0xFF00FF00), child: Text('hidden')),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(placeholderKey), findsNothing);
+
+      await settleSnapshot(tester);
+      expect(find.byKey(placeholderKey), findsOneWidget);
+      expect(renderRegion(tester).captureColor, isNull, reason: 'the placeholder replaces the solid colour');
+      expect(tester.getSize(find.byKey(placeholderKey)), const Size(200, 80));
+      expect(find.bySemanticsLabel('hidden'), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('keeps the child interactive while it is engaged', (WidgetTester tester) async {
+      var taps = 0;
+      await tester.pumpWidget(
+        region(
+          protection: SensitiveProtection.always,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => taps++,
+            child: const SizedBox(width: 200, height: 80),
+          ),
+        ),
+      );
+      await tester.pump();
+      await settleSnapshot(tester);
+
+      await tester.tap(find.byType(GestureDetector));
+      await tester.pump();
+
+      expect(taps, 1);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('gives the subtree the constraints it received, unchanged', (WidgetTester tester) async {
+      BoxConstraints? seen;
+      await tester.pumpWidget(
+        ScreenshotShieldScope(
+          shield: shield,
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Center(
+              child: SizedBox(
+                width: 200,
+                height: 100,
+                child: ScreenshotShieldSensitiveView(
+                  protection: SensitiveProtection.always,
+                  child: LayoutBuilder(
+                    builder: (BuildContext context, BoxConstraints constraints) {
+                      seen = constraints;
+                      return const SizedBox.shrink();
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await settleSnapshot(tester);
+
+      expect(seen!.minWidth, 200);
+      expect(seen!.minHeight, 100);
+      expect(seen!.maxHeight, 100);
+      expect(tester.getSize(find.byType(ScreenshotShieldRegionLayout)), const Size(200, 100));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('creates the platform view once, not on every refresh', (WidgetTester tester) async {
+      await tester.pumpWidget(region(protection: SensitiveProtection.always));
+      await tester.pump();
+      await settleSnapshot(tester);
+      final int before = snapshotCount();
+
+      await tester.pump(const Duration(milliseconds: 100));
+      await settleSnapshot(tester);
+
+      expect(createCalls, 1);
+      expect(find.byType(AndroidViewSurface), findsOneWidget);
+      expect(snapshotCount(), before, reason: 'a static region does not refresh on its own');
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('engages while the app is not in the foreground, and disengages on return', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(region());
+      expect(find.byType(PlatformViewLink), findsNothing);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.byType(PlatformViewLink), findsOneWidget);
+      await tester.pump();
+      expect(find.byType(AndroidViewSurface), findsOneWidget);
+      await settleSnapshot(tester);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(find.byType(PlatformViewLink), findsNothing);
+      expect(find.text('secret'), findsOneWidget);
+      expect(renderRegion(tester).captureColor, isNull);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('renders the child directly when disabled', (WidgetTester tester) async {
+      await tester.pumpWidget(region(enabled: false, protection: SensitiveProtection.always));
+      await tester.pump();
+
+      expect(find.text('secret'), findsOneWidget);
+      expect(find.byType(PlatformViewLink), findsNothing);
+      expect(find.byType(ScreenshotShieldRegionLayout), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('stands down while whole-window prevention is active', (WidgetTester tester) async {
+      await ScreenshotShield(platform: _FakeShieldPlatform()).setProtection(preventCapture: true);
+
+      await tester.pumpWidget(region(protection: SensitiveProtection.always));
+      await tester.pump();
+
+      expect(find.text('secret'), findsOneWidget);
+      expect(find.byType(PlatformViewLink), findsNothing);
+      expect(renderRegion(tester).captureColor, isNull);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
 }
 

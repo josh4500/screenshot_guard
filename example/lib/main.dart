@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:screenshot_shield/screenshot_shield.dart';
 
 final RouteObserver<ModalRoute<void>> routeObserver =

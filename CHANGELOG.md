@@ -1,3 +1,24 @@
+## 0.3.0
+
+### Features
+
+* **Android:** `ScreenshotShieldSensitiveView` now keeps its region out of captures on
+  Android as well as iOS. While engaged it hosts a secure `SurfaceView`
+  (`SurfaceView.setSecure`) with hybrid composition and draws the same raw-RGBA copy
+  the iOS view shows, so the user keeps seeing and interacting with the live subtree
+  while screenshots, recordings and the app-switcher snapshot get a black rectangle
+  over the region. The surface stays translucent until the first copy is drawn and
+  Dart paints nothing over the subtree before then, so using the widget never hides
+  the wrapped child. `isSupported` is `true` on Android; desktop platforms still
+  build the child directly.
+* **Android:** the capture placeholder and `captureColor` are iOS-only: the system
+  blacks out the whole secure surface in captures, so Android captures show a black
+  rectangle the size of the region. Screen-recording detection (and with it
+  `whileRecording`) still needs Android 15+. Android takes its app-switcher snapshot as
+  the app pauses, usually before an `inactive`-triggered region has drawn its first
+  copy, so `whileCaptured` does not reliably cover the app-switcher card there; use
+  `always` for region-level protection or whole-window `backgroundBlur`.
+
 ## 0.2.0
 
 ### Fixes
