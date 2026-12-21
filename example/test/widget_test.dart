@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:screenshot_shield/screenshot_shield.dart';
 import 'package:screenshot_shield/screenshot_shield_platform_interface.dart';
@@ -11,6 +11,9 @@ class _FakePlatform extends ScreenshotShieldPlatform {
 
   @override
   Stream<void> get onScreenshotDetected => controller.stream;
+
+  @override
+  Stream<bool> get onScreenRecordingChanged => const Stream<bool>.empty();
 
   @override
   Future<void> startListening() async {}

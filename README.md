@@ -18,7 +18,7 @@ region, and hides your app's content in the app switcher.
 - **Detect screen recording and mirroring** - a stream and a getter you can react to
   (Android 15+, iOS; best-effort on desktop).
 - **Protect one region** - keep a card number or a balance out of recordings while the
-  rest of the screen stays capturable (iOS).
+  rest of the screen stays capturable (Android, iOS).
 - **App-switcher privacy** - hide the app's content when it goes to the background.
 - **Route-aware guards** - protection turns on while a screen is visible and off when it
   isn't, and several guards can be active at once.
@@ -30,7 +30,7 @@ region, and hides your app's content in the app switcher.
 | Prevent capture (`preventCapture`) | ✅ | ✅¹ | ✅ | ❌ |
 | Screenshot detection | ✅² | ✅ | ❌ | ❌ |
 | Screen-recording detection | ✅ 15+ | ✅ | ⚠️³ | ⚠️³ |
-| Region protection (`ScreenshotShieldSensitiveView`) | ❌ | ✅¹ | ❌ | ❌ |
+| Region protection (`ScreenshotShieldSensitiveView`) | ✅⁴ | ✅¹ | ❌ | ❌ |
 | App-switcher privacy (`backgroundBlur`) | ✅ | ✅ | ✅ | ❌ |
 | Keyboard protection | ❌ | ✅¹ | ❌ | ❌ |
 
@@ -39,6 +39,9 @@ region, and hides your app's content in the app switcher.
 ² Android 14+ uses the system API. Android 10-13 needs a media permission granted by the
 host app (see [Android](#android)).
 ³ A heuristic that looks for known recorder programs; see [Windows and Linux](#windows-and-linux).
+⁴ The capture shows a black rectangle over the region (the system blacks out the secure
+surface); `captureColor` and `capturePlaceholder` are iOS-only. Screen-recording detection
+is Android 15+.
 
 ## Install
 
@@ -139,7 +142,7 @@ ScreenshotShieldRouteGuard(
 )
 ```
 
-### Protecting one region (iOS)
+### Protecting one region (iOS and Android)
 
 `ScreenshotShieldSensitiveView` keeps one part of the screen out of captures while the
 rest stays capturable:
@@ -184,22 +187,29 @@ capturePlaceholder: ClipRRect(
 ```
 
 Anything the placeholder leaves uncovered or translucent shows the live content to
-captures, so keep it opaque over sensitive content unless a blur is what you want.
+captures, so keep it opaque over sensitive content unless a blur is what you want. On
+Android the system blacks out the region's secure surface in captures, so captures get a
+black rectangle of the region's size and neither `capturePlaceholder` nor `captureColor`
+is shown there. On Android the system takes its app-switcher snapshot as the app pauses,
+usually before the region has engaged, so `whileCaptured` does not reliably cover the
+app-switcher card there: use `protection: SensitiveProtection.always` for region-level
+coverage, or whole-window `backgroundBlur` / `preventCapture`.
 
 | `protection` | Covers | Cost |
 |---|---|---|
 | `SensitiveProtection.whileRecording` | screen recordings and mirroring | none while not recording |
-| `SensitiveProtection.whileCaptured` (default) | the above, plus the app-switcher snapshot | none while not captured |
+| `SensitiveProtection.whileCaptured` (default) | the above, plus the app-switcher snapshot (iOS) | none while not captured |
 | `SensitiveProtection.always` | the above, plus foreground screenshots | continuous, see below |
 
 By default the widget is effectively not there: it lays out and paints `child`
 unchanged, creates no platform view and rasterises nothing. It takes over only while the
 screen is recorded or mirrored (`ScreenshotShield.isScreenRecording`) or the app is in the
 background. While engaged, the subtree stays live and interactive - taps, focus and text
-input reach `child` - and a native view nested in a capture-excluded canvas shows a copy
+input reach `child` - and a native view the OS leaves out of captures shows a copy
 of it that refreshes when the subtree repaints, about 30 times a second by default
 (`refreshInterval`; `Duration.zero` refreshes on every frame). A capture sees
-`captureColor` instead. Content that repaints inside its own repaint boundary - a text
+the capture placeholder (iOS) or a black rectangle (Android) instead. Content that
+repaints inside its own repaint boundary - a text
 field's caret and selection, a scrolling list - does not trigger a refresh; call
 `ScreenshotShieldSensitiveViewController.refresh()` when it changes.
 
@@ -207,7 +217,8 @@ iOS reports a recording slightly after it starts, and the first copy takes a fra
 to land, so the first moments of a recording can include the region, and the region can
 flash briefly on screen as it engages. Use `protection: SensitiveProtection.always` for
 content that must never appear (the copy is then already in place when a recording
-starts), at the cost below.
+starts), at the cost below. Screen-recording detection is only reported on Android 15+;
+on older Android versions `whileRecording` never engages.
 
 `protection: SensitiveProtection.always` keeps the region engaged permanently, which also
 blanks foreground screenshots, at these costs:
@@ -219,6 +230,12 @@ blanks foreground screenshots, at these costs:
 - The copy is one frame behind.
 
 Region protection stands down while whole-window prevention is active.
+
+On iOS the copy is a native view nested in a capture-excluded canvas. On Android it is a
+`SurfaceView` marked secure (`SurfaceView.setSecure`) in the window, hosted with hybrid
+composition and driven by the same raw-RGBA snapshots; the surface is translucent until
+the first copy is drawn, so the live subtree never disappears behind an empty view.
+Desktop platforms build `child` directly.
 
 <details>
 <summary>Why a foreground screenshot cannot be blanked per region without a copy</summary>
@@ -232,7 +249,9 @@ to blank a region in a screenshot is to display something native in it: a raster
 copy, which is what `protection: always` does.
 
 Flutter's own `SensitiveContent` widget is not an alternative: it obscures the **entire
-screen** during media projection, and only on Android 15+.
+screen** during media projection, and only on Android 15+. (It also builds nothing until
+its platform registration completes, which can leave the wrapped child missing on
+Android; `ScreenshotShieldSensitiveView` keeps the child visible while protection engages.)
 
 </details>
 

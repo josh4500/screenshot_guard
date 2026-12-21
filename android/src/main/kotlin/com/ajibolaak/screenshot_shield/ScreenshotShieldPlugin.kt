@@ -55,6 +55,10 @@ class ScreenshotShieldPlugin :
         ScreenshotShieldHostApi.setUp(messenger, this)
         OnScreenshotDetectedStreamHandler.register(messenger, streamHandler)
         OnScreenRecordingChangedStreamHandler.register(messenger, screenRecordingStreamHandler)
+        flutterPluginBinding.platformViewRegistry.registerViewFactory(
+            ScreenshotShieldSensitiveViewFactory.VIEW_TYPE,
+            ScreenshotShieldSensitiveViewFactory(messenger),
+        )
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
